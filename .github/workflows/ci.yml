@@ -1,0 +1,201 @@
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+            backend:
+              - 'backend/**'
+            workflow:
+              - '.github/**'
+
+  frontend:
+    name: Frontend
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Setup Firebase config for CI
+        if: github.event_name == 'pull_request'
+        run: cp firebase_config.example.ts firebase_config.ts
+
+      - name: Create .env for CI build
+        if: github.event_name == 'pull_request'
+        run: echo "NEXT_PUBLIC_API_URL=http://localhost:8000" > .env
+
+      - name: Build Next.js app (PR)
+        if: github.event_name == 'pull_request'
+        run: npm run build
+
+      - name: Create Firebase config
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: jsdaniell/create-json@v1
+        with:
+          name: "firebase_config.json"
+          json: ${{ secrets.FIREBASE_CONFIG }}
+
+      - name: Convert Firebase config to TypeScript
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "export const firebaseConfig = " > firebase_config.ts
+          cat firebase_config.json >> firebase_config.ts
+          echo ";" >> firebase_config.ts
+
+      - name: Create .env file
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: echo "NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }}" > .env
+
+      - name: Build Next.js app
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: npm run build
+
+      - name: Configure AWS credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActions-Deploy-Frontend
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+          role-session-name: GitHubActionsFrontend
+
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+            docker login --username AWS --password-stdin ${{ secrets.ECR_REPO_FRONTEND }}
+
+      - name: Build and push Docker image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          docker build \
+            --build-arg NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }} \
+            -t frontend-app .
+          docker tag frontend-app:latest ${{ secrets.ECR_REPO_FRONTEND }}:$IMAGE_TAG
+          docker tag frontend-app:latest ${{ secrets.ECR_REPO_FRONTEND }}:latest
+          docker push ${{ secrets.ECR_REPO_FRONTEND }}:$IMAGE_TAG
+          docker push ${{ secrets.ECR_REPO_FRONTEND }}:latest
+
+      - name: Deploy to AWS ECS
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          aws ecs update-service \
+            --cluster ${{ secrets.ECS_CLUSTER_NAME }} \
+            --service ${{ secrets.ECS_SERVICE_FRONTEND }} \
+            --force-new-deployment
+
+  backend:
+    name: Backend
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Python syntax
+        if: github.event_name == 'pull_request'
+        run: python -m compileall app
+
+      - name: Validate Docker build
+        if: github.event_name == 'pull_request'
+        run: docker build -t backend-test .
+
+      - name: Configure AWS credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActions-Deploy-Backend
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
+          role-session-name: GitHubActionsBackend
+
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+            docker login --username AWS --password-stdin ${{ secrets.ECR_REPO_BACKEND }}
+
+      - name: Build and push Docker image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          docker build -t aerospace-backend .
+          docker tag aerospace-backend:latest ${{ secrets.ECR_REPO_BACKEND }}:$IMAGE_TAG
+          docker tag aerospace-backend:latest ${{ secrets.ECR_REPO_BACKEND }}:latest
+          docker push ${{ secrets.ECR_REPO_BACKEND }}:$IMAGE_TAG
+          docker push ${{ secrets.ECR_REPO_BACKEND }}:latest
+
+      - name: Deploy to AWS ECS
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          aws ecs update-service \
+            --cluster ${{ secrets.ECS_CLUSTER_NAME }} \
+            --service ${{ secrets.ECS_SERVICE_BACKEND }} \
+            --force-new-deployment
+
+      - name: Verify backend health
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          for i in {1..12}; do
+            if curl -fsS "${{ secrets.NEXT_PUBLIC_API_URL }}/health"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Backend health check failed"
+          exit 1

@@ -1,0 +1,24 @@
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/.env
+frontend/.env.local
+frontend/.env.*.local
+!frontend/.env.example
+frontend/firebase_config.ts
+frontend/.vercel
+
+# Backend
+backend/venv/
+backend/__pycache__/
+backend/.env
+!backend/.env.example
+backend/firebase-adminsdk.json
+backend/*firebase-adminsdk*.json
+backend/firebase_credentials.json
+
+# Shared
+.DS_Store
+*.pem
